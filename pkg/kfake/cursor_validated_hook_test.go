@@ -3,9 +3,11 @@ package kfake_test
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -86,7 +88,8 @@ func moveLeader(t *testing.T, c *kfake.Cluster, topic string, partition int32) {
 	}
 }
 
-func topicID(t *testing.T, seeds []string, topic string) [16]byte {
+// metadata returns what the brokers say about the topic.
+func metadata(t *testing.T, seeds []string, topic string) *kmsg.MetadataResponse {
 	t.Helper()
 	cl := newClient(t, kgo.SeedBrokers(seeds...))
 	req := kmsg.NewPtrMetadataRequest()
@@ -97,7 +100,12 @@ func topicID(t *testing.T, seeds []string, topic string) [16]byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := resp.Topics[0].TopicID
+	return resp
+}
+
+func topicID(t *testing.T, seeds []string, topic string) [16]byte {
+	t.Helper()
+	id := metadata(t, seeds, topic).Topics[0].TopicID
 	if id == ([16]byte{}) {
 		t.Fatal("the fake broker returned no topic ID")
 	}
@@ -239,7 +247,7 @@ func TestCursorValidatedHookWaitsForEpochAnswer(t *testing.T) {
 	c, seeds := startCluster(t, topic, 1)
 	producePartition(t, seeds, topic, 0, 2)
 	leader := scriptEpochs(c)
-	leader.hold = make(chan struct{})
+	leader.holdAnswers(t)
 	rec := new(cursorRecorder)
 	cl := newClient(t, kgo.SeedBrokers(seeds...), kgo.WithHooks(rec), fastMetadata(),
 		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {0: kgo.NewOffset().At(0)}}))
@@ -252,12 +260,113 @@ func TestCursorValidatedHookWaitsForEpochAnswer(t *testing.T) {
 	if events := rec.snapshot(); len(events) != 2 {
 		t.Errorf("the hook was called before the epoch was validated: %+v", events)
 	}
-	close(leader.hold)
+	leader.release()
 	eventually(t, "the validated position", func() bool { return len(rec.snapshot()) == 4 })
 	events := rec.snapshot()
 	expectPairs(t, events, topicID(t, seeds, topic))
 	if events[2].epoch != 1 || events[3].offset != 2 || events[3].cause != nil {
 		t.Errorf("got %+v, want leader epoch 1 and offset 2 without a cause", events[2:])
+	}
+}
+
+// TestCursorValidatedHookWaitsForListedOffset covers a move while a rejected offset is being replaced. The position has
+// an offset but no epoch, so there is nothing to validate, but the partition is not fetched at that offset any more.
+func TestCursorValidatedHookWaitsForListedOffset(t *testing.T) {
+	t.Parallel()
+	const topic = "cursor-hook-out-of-range"
+	c, seeds := startCluster(t, topic, 1)
+	producePartition(t, seeds, topic, 0, 2)
+
+	// Until it is told to answer, the leader keeps the load pending with a retryable error. The first list that asks
+	// under leader epoch 1 comes after the client finished the move.
+	var answer, moved atomic.Bool
+	var asked atomic.Int32
+	c.ControlKey(keyListOffsets, func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+		if answer.Load() {
+			return nil, nil, false
+		}
+		c.KeepControl()
+		req := kreq.(*kmsg.ListOffsetsRequest)
+		resp := req.ResponseKind().(*kmsg.ListOffsetsResponse)
+		for _, rt := range req.Topics {
+			st := kmsg.NewListOffsetsResponseTopic()
+			st.Topic = rt.Topic
+			for _, rp := range rt.Partitions {
+				sp := kmsg.NewListOffsetsResponseTopicPartition()
+				sp.Partition, sp.ErrorCode = rp.Partition, kerr.LeaderNotAvailable.Code
+				st.Partitions = append(st.Partitions, sp)
+				if rp.CurrentLeaderEpoch == 1 {
+					moved.Store(true)
+				}
+			}
+			resp.Topics = append(resp.Topics, st)
+		}
+		asked.Add(1)
+		return resp, nil, true
+	})
+
+	rec := new(cursorRecorder)
+	cl := newClient(t, kgo.SeedBrokers(seeds...), kgo.WithHooks(rec), fastMetadata(),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {0: kgo.NewOffset().At(100)}}))
+	eventually(t, "the offset to be out of range", func() bool { return asked.Load() > 0 })
+	moveLeader(t, c, topic, 0)
+	cl.ForceMetadataRefresh()
+	eventually(t, "the client to move", moved.Load)
+	if events := rec.snapshot(); len(events) != 2 || events[1].offset != 100 {
+		t.Errorf("got %+v, want only the assigned offset before the new one is listed", events)
+	}
+
+	answer.Store(true)
+	expectOffsets(t, pollOffsets(t, cl, 2), 0, 1)
+	events := rec.snapshot()
+	expectPairs(t, events, topicID(t, seeds, topic))
+	if len(events) != 4 || events[2].epoch != 1 || events[3].offset != 0 {
+		t.Errorf("got %+v, want the listed offset 0 validated at leader epoch 1 last", events)
+	}
+}
+
+// TestCursorValidatedHookWaitsOnMoveToUnknownEpoch covers a consumed position that is being validated while the leader
+// epoch becomes unknown. The move itself needs no validation then, but the one before it is still not answered.
+func TestCursorValidatedHookWaitsOnMoveToUnknownEpoch(t *testing.T) {
+	t.Parallel()
+	const topic = "cursor-hook-unknown-epoch"
+	c, seeds := startCluster(t, topic, 1)
+	producePartition(t, seeds, topic, 0, 2)
+	leader := scriptEpochs(c)
+	rec := new(cursorRecorder)
+	cl := newClient(t, kgo.SeedBrokers(seeds...), kgo.WithHooks(rec), fastMetadata(), kgo.KeepOffsetOnUndefinedEpoch(),
+		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {0: kgo.NewOffset().At(0)}}))
+	expectOffsets(t, pollOffsets(t, cl, 2), 0, 1)
+	leader.set(0, undefinedEnd) // keeps the validation pending
+	moveLeader(t, c, topic, 0)
+	cl.ForceMetadataRefresh()
+	leader.awaitAsked(t, 0, 1)
+
+	// From now on, metadata has no leader epoch. The client accepts that after it saw it a few times.
+	meta := metadata(t, seeds, topic)
+	meta.Topics[0].Partitions[0].LeaderEpoch = -1
+	c.ControlKey(keyMetadata, func(req kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		resp := *meta
+		resp.SetVersion(req.GetVersion())
+		return &resp, nil, true
+	})
+	cl.ForceMetadataRefresh()
+	eventually(t, "a question without a leader epoch", func() bool {
+		epoch, ok := leader.askedUnder(0)
+		return ok && epoch == -1
+	})
+	if events := rec.snapshot(); len(events) != 2 {
+		t.Errorf("the hook was called before the epoch was validated: %+v", events)
+	}
+
+	leader.set(0, healthyEnd)
+	eventually(t, "the validated position", func() bool { return len(rec.snapshot()) >= 4 })
+	events := rec.snapshot()
+	expectPairs(t, events, meta.Topics[0].TopicID)
+	if len(events) != 4 || events[2].epoch != -1 || events[3].offset != 2 || events[3].cause != nil {
+		t.Errorf("got %+v, want an unknown leader epoch and offset 2 without a cause last", events)
 	}
 }
 

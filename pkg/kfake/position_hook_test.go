@@ -15,6 +15,8 @@ import (
 // Wire keys for the control hooks below.
 const (
 	keyFetch                int16 = 1
+	keyListOffsets          int16 = 2
+	keyMetadata             int16 = 3
 	keyOffsetForLeaderEpoch int16 = 23
 )
 

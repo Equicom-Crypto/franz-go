@@ -442,12 +442,17 @@ func (hs hooks) fetchPositionResolved(topic string, partition int32, offset int6
 //     position or the new leader epoch is unknown. The former is the case for
 //     an exact offset assigned without an epoch, until a record is consumed.
 //     The position does not change, so HookFetchPositionResolved is not
-//     called.
+//     called. If the position is still being loaded or validated during the
+//     move, the hook is not called for the move, only once that finishes.
 //
 // Otherwise, a move to a new leader epoch is first validated with
 // OffsetForLeaderEpoch, and this hook is called once that validation is
-// answered. The hook describes which log the position is used against. It does
-// not say that the position itself is free of data loss: see the cause of
+// answered. With KeepOffsetOnUndefinedEpoch, an undefined answer (-1) for a
+// known epoch does not count: the client asks again, and the hook is not called
+// until a leader gives a definite answer.
+//
+// The hook describes which log the position is used against. It does not say
+// that the position itself is free of data loss: see the cause of
 // HookFetchPositionResolved for that.
 //
 // The hook can be called more than once with the same arguments. Calls for one

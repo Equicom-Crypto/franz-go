@@ -1979,6 +1979,18 @@ func (s *consumerSession) handleListOrEpochResults(loaded loadedOffsets) (reload
 			s.c.usingCursors.use(load.cursor)
 		}
 
+		reload := func() {
+			if debug {
+				treloading := reloading[load.topic]
+				if treloading == nil {
+					treloading = make(map[int32]epochOffsetWhy)
+					reloading[load.topic] = treloading
+				}
+				treloading[load.partition] = epochOffsetWhy{EpochOffset{load.leaderEpoch, load.offset}, load.err}
+			}
+			reloads.addLoad(load.topic, load.partition, loaded.loadType, load.request)
+		}
+
 		var edl *ErrDataLoss
 		switch {
 		case errors.As(load.err, &edl):
@@ -2001,21 +2013,12 @@ func (s *consumerSession) handleListOrEpochResults(loaded loadedOffsets) (reload
 				)
 			}
 			load.request.undefinedEpochs++
-			reloads.addLoad(load.topic, load.partition, loaded.loadType, load.request)
+			reload()
 
 		default: // from ErrorCode in a response, or broker request err, or request is canceled as our session is ending
-			reloads.addLoad(load.topic, load.partition, loaded.loadType, load.request)
+			reload()
 			if !kerr.IsRetriable(load.err) && !isRetryableBrokerErr(load.err) && !isDialNonTimeoutErr(load.err) && !isContextErr(load.err) { // non-retryable response error; signal such in a response
 				s.c.addFakeReadyForDraining(load.topic, load.partition, load.err, fmt.Sprintf("notification of non-retryable error from %s request", loaded.loadType))
-			}
-
-			if debug {
-				treloading := reloading[load.topic]
-				if treloading == nil {
-					treloading = make(map[int32]epochOffsetWhy)
-					reloading[load.topic] = treloading
-				}
-				treloading[load.partition] = epochOffsetWhy{EpochOffset{load.leaderEpoch, load.offset}, load.err}
 			}
 		}
 	}
@@ -2241,7 +2244,12 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 			continue // should not happen: kafka replied with something we did not ask for
 		}
 
-		topicPartitions := topics.loadTopic(topic) // must be non-nil at this point
+		topicPartitions := topics.loadTopic(topic)
+		if topicPartitions == nil {
+			// Our session was stopped and the topic was purged
+			// before we got here. Nothing uses our results.
+			continue
+		}
 		for j, rPartition := range rTopic.Partitions {
 			partition := rPartition.Partition
 			loadPart, ok := loadParts[partition]

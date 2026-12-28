@@ -646,11 +646,13 @@ func (old *topicPartition) migrateCursorTo( //nolint:revive // old/new naming ma
 
 	old.cursor.topicPartitionData = new.topicPartitionData
 
-	// If there is nothing to validate, the cursor continues at its offset
-	// under the new leader epoch. Cursors without an offset are not being
-	// consumed, or are still loading their offset; the latter call the hook
-	// once loaded.
-	if !validate && old.cursor.offset >= 0 {
+	// If there is nothing to validate, a usable cursor continues at its
+	// offset under the new leader epoch. With the session stopped, no fetch
+	// is using the cursor. If it is still not usable, it is not consumed, or
+	// an offset or epoch load is pending. The cursor can have an offset in
+	// the latter case (say, one that is out of range), but that offset may
+	// be replaced; the hook is called once the load finishes.
+	if !validate && old.cursor.offset >= 0 && old.cursor.usable() {
 		css.cl.cfg.hooks.fetchCursorValidated(old.cursor)
 	}
 
