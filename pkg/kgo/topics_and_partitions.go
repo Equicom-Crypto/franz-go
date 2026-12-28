@@ -629,7 +629,8 @@ func (old *topicPartition) migrateCursorTo( //nolint:revive // old/new naming ma
 	//
 	// Metadata ensures that leaderEpoch is non-negative only if the broker
 	// supports KIP-320.
-	if new.leaderEpoch != -1 && old.cursor.lastConsumedEpoch >= 0 {
+	validate := new.leaderEpoch != -1 && old.cursor.lastConsumedEpoch >= 0
+	if validate {
 		// Since the cursor consumed messages, it is definitely usable.
 		// We use it so that the epoch load can finish using it
 		// properly.
@@ -644,6 +645,14 @@ func (old *topicPartition) migrateCursorTo( //nolint:revive // old/new naming ma
 	}
 
 	old.cursor.topicPartitionData = new.topicPartitionData
+
+	// If there is nothing to validate, the cursor continues at its offset
+	// under the new leader epoch. Cursors without an offset are not being
+	// consumed, or are still loading their offset; the latter call the hook
+	// once loaded.
+	if !validate && old.cursor.offset >= 0 {
+		css.cl.cfg.hooks.fetchCursorValidated(old.cursor)
+	}
 
 	old.cursor.source.addCursor(old.cursor)
 	new.cursor = old.cursor
