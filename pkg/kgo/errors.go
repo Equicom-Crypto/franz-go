@@ -277,6 +277,10 @@ func (e *ErrFirstReadEOF) Error() string {
 // this returns the custom dialer's wrapped error).
 func (e *ErrFirstReadEOF) Unwrap() error { return e.err }
 
+// errUndefinedEpoch is internal to epoch loading: the broker does not know the
+// epoch we are validating, and we were asked to keep our offset and retry.
+var errUndefinedEpoch = errors.New("broker does not know the leader epoch of the last consumed record")
+
 // ErrDataLoss is returned for Kafka >=2.1 when data loss is detected and the
 // client is able to reset to the last valid offset.
 type ErrDataLoss struct {

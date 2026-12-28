@@ -165,6 +165,7 @@ type cfg struct {
 	maxConcurrentFetches      int
 	disableFetchSessions      bool
 	keepRetryableFetchErrors  bool
+	keepUndefinedEpochOffset  bool
 	disableFetchCRCValidation bool
 
 	recheckPreferredReplicaInterval time.Duration
@@ -1632,6 +1633,30 @@ func WithDecompressor(decompressor Decompressor) ConsumerOpt {
 // errors being returned in fetches (and ignore the other errors).
 func KeepRetryableFetchErrors() ConsumerOpt {
 	return consumerOpt{func(cfg *cfg) { cfg.keepRetryableFetchErrors = true }}
+}
+
+// KeepOffsetOnUndefinedEpoch switches the client to keep a partition's fetch
+// offset if the broker cannot validate it, rather than resetting the offset.
+//
+// After a leader change, the client asks the new leader where the epoch of the
+// last consumed record ends (OffsetForLeaderEpoch, KIP-320). A leader that does
+// not know that epoch answers with an undefined epoch and end offset (-1). This
+// does not mean data was lost: the leader may just be behind. By default, the
+// client returns an ErrDataLoss for the partition and resets the partition,
+// which can skip records that were not consumed yet.
+//
+// With this option, the client instead keeps the offset and asks again after a
+// pause of about one second, until a leader gives a definite answer. The
+// partition is not fetched and no error is returned from polling while this is
+// the case; the client logs a warning on the first such answer and about every
+// minute after that. Other partitions are not affected. Removing the partition
+// from the client (a revoke, a purge, or closing) ends the retries, and so does
+// setting a new offset with SetOffsets for a partition that was consumed.
+//
+// A partition stays unfetched for as long as no leader knows the epoch. If you
+// use an explicit epoch with [Offset.WithEpoch], be sure that it exists.
+func KeepOffsetOnUndefinedEpoch() ConsumerOpt {
+	return consumerOpt{func(cfg *cfg) { cfg.keepUndefinedEpochOffset = true }}
 }
 
 // DisableFetchCRCValidation disables crc32 checksum validation when fetching.

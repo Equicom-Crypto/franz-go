@@ -433,6 +433,59 @@ func (hs hooks) fetchPositionResolved(topic string, partition int32, offset int6
 	}
 }
 
+// HookFetchCursorValidated is called when a partition's fetch position starts
+// to be used under a leader epoch. It is called:
+//
+//   - immediately before every HookFetchPositionResolved call, and
+//   - when a partition that has a fetch position moves to a new leader or
+//     leader epoch and there is nothing to validate, because the epoch of the
+//     position or the new leader epoch is unknown. The former is the case for
+//     an exact offset assigned without an epoch, until a record is consumed.
+//     The position does not change, so HookFetchPositionResolved is not
+//     called. If the position is still being loaded or validated during the
+//     move, the hook is not called for the move, only once that finishes.
+//
+// Otherwise, a move to a new leader epoch is first validated with
+// OffsetForLeaderEpoch, and this hook is called once that validation is
+// answered. With KeepOffsetOnUndefinedEpoch, an undefined answer (-1) for a
+// known epoch does not count: the client asks again, and the hook is not called
+// until a leader gives a definite answer.
+//
+// The hook describes which log the position is used against. It does not say
+// that the position itself is free of data loss: see the cause of
+// HookFetchPositionResolved for that.
+//
+// The hook can be called more than once with the same arguments. Calls for one
+// partition are never concurrent with each other, but they can come from
+// different goroutines.
+//
+// The hook runs before the partition is fetched under the leader epoch. It is
+// called while internal consumer locks are held. Implementations must return
+// quickly, must not block, must not perform I/O, and must not call methods on
+// the client, since doing so can deadlock.
+type HookFetchCursorValidated interface {
+	// OnFetchCursorValidated is passed the topic and partition, the topic
+	// ID the client fetches the partition by (all zero if the brokers do
+	// not support topic IDs), and the partition's leader epoch the client
+	// fetches under (-1 if unknown).
+	//
+	// The topic ID is the one the client first learned. It does not change
+	// if the topic is recreated, unless the topic is purged from the client.
+	OnFetchCursorValidated(topic string, partition int32, topicID [16]byte, leaderEpoch int32)
+}
+
+// fetchCursorValidated calls OnFetchCursorValidated on each
+// HookFetchCursorValidated in hs. This must be called either with the consumer
+// session stopped or from within the session that is loading the cursor, since
+// it reads the cursor's leader epoch.
+func (hs hooks) fetchCursorValidated(c *cursor) {
+	for _, h := range hs {
+		if fh, ok := h.(HookFetchCursorValidated); ok {
+			fh.OnFetchCursorValidated(c.topic, c.partition, c.topicID, c.leaderEpoch)
+		}
+	}
+}
+
 /////////////
 // HELPERS //
 /////////////
@@ -456,7 +509,8 @@ func implementsAnyHook(h Hook) bool {
 		HookProduceRecordUnbuffered,
 		HookFetchRecordBuffered,
 		HookFetchRecordUnbuffered,
-		HookFetchPositionResolved:
+		HookFetchPositionResolved,
+		HookFetchCursorValidated:
 		return true
 	}
 	return false

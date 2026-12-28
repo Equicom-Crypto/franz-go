@@ -1050,11 +1050,21 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 							usedCursor.unset()
 							shouldKeep = false
 						} else { // how == assignSetMatching
+							c.cl.cfg.hooks.fetchCursorValidated(usedCursor)
 							c.cl.cfg.hooks.fetchPositionResolved(usedCursor.topic, usedCursor.partition, assignPart.at, assignPart.epoch, nil)
 							usedCursor.setOffset(cursorOffset{
 								offset:            assignPart.at,
 								lastConsumedEpoch: assignPart.epoch,
 							})
+							// An epoch load can stay pending for long if we
+							// keep offsets on undefined epochs. The load would
+							// overwrite the offset we just set, so we drop it.
+							// It is also the only thing that would make the
+							// cursor usable again, so we do that here; the
+							// session is stopped, nothing is fetched yet.
+							if c.cl.cfg.keepUndefinedEpochOffset && loadOffsets.removeLoad(usedCursor.topic, usedCursor.partition) {
+								usedCursor.allowUsable()
+							}
 						}
 					}
 				}
@@ -1199,6 +1209,7 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 			if offset.at >= 0 && partition >= 0 && partition < int32(len(topicPartitions.partitions)) {
 				part := topicPartitions.partitions[partition]
 				cursor := part.cursor
+				c.cl.cfg.hooks.fetchCursorValidated(cursor)
 				c.cl.cfg.hooks.fetchPositionResolved(topic, partition, offset.at, -1, nil)
 				cursor.setOffset(cursorOffset{
 					offset:            offset.at,
@@ -1332,6 +1343,11 @@ type offsetLoadMap map[string]map[int32]offsetLoad
 // to directly use if a cursor had a preferred replica.
 type offsetLoad struct {
 	replica int32 // -1 means leader
+
+	// How often a broker did not know the epoch of this load, if we keep
+	// offsets on undefined epochs. This is only used to limit logging.
+	undefinedEpochs int
+
 	Offset
 }
 
@@ -1403,7 +1419,7 @@ func (l *listOrEpochLoads) addLoad(t string, p int32, loadType listOrEpochLoadTy
 	ps[p] = load
 }
 
-func (l *listOrEpochLoads) removeLoad(t string, p int32) {
+func (l *listOrEpochLoads) removeLoad(t string, p int32) (removed bool) {
 	for _, m := range []offsetLoadMap{
 		l.List,
 		l.Epoch,
@@ -1415,11 +1431,15 @@ func (l *listOrEpochLoads) removeLoad(t string, p int32) {
 		if ps == nil {
 			continue
 		}
+		if _, exists := ps[p]; exists {
+			removed = true
+		}
 		delete(ps, p)
 		if len(ps) == 0 {
 			delete(m, t)
 		}
 	}
+	return removed
 }
 
 func (l listOrEpochLoads) each(fn func(string, int32)) {
@@ -1789,6 +1809,16 @@ func (s *consumerSession) listOrEpoch(waiting listOrEpochLoads, immediate bool, 
 		return
 	}
 
+	// The metadata update can finish before we create listOrEpochMetaCh
+	// below, and we then miss its signal until the next update. This is
+	// rare, but retrying undefined epochs runs through here for as long as
+	// a broker does not know an epoch. If we lock before we trigger, we
+	// cannot miss the signal: signaling requires the same lock.
+	keepOffset := s.c.cl.cfg.keepUndefinedEpochOffset
+	if keepOffset {
+		s.listOrEpochMu.Lock()
+	}
+
 	wait := true
 	if immediate {
 		s.c.cl.triggerUpdateMetadataNow(why)
@@ -1796,7 +1826,9 @@ func (s *consumerSession) listOrEpoch(waiting listOrEpochLoads, immediate bool, 
 		wait = s.c.cl.triggerUpdateMetadata(false, why) // avoid trigger if within refresh interval
 	}
 
-	s.listOrEpochMu.Lock() // collapse any listOrEpochs that occur during meta update into one
+	if !keepOffset {
+		s.listOrEpochMu.Lock() // collapse any listOrEpochs that occur during meta update into one
+	}
 	if !s.listOrEpochLoadsWaiting.isEmpty() {
 		s.listOrEpochLoadsWaiting.mergeFrom(waiting)
 		s.listOrEpochMu.Unlock()
@@ -1937,6 +1969,7 @@ func (s *consumerSession) handleListOrEpochResults(loaded loadedOffsets) (reload
 
 			// Runs before the cursor is usable, so the partition is not fetched
 			// before the hook returns.
+			s.c.cl.cfg.hooks.fetchCursorValidated(load.cursor)
 			s.c.cl.cfg.hooks.fetchPositionResolved(load.topic, load.partition, load.offset, load.leaderEpoch, load.err)
 			load.cursor.setOffset(cursorOffset{
 				offset:            load.offset,
@@ -1944,6 +1977,18 @@ func (s *consumerSession) handleListOrEpochResults(loaded loadedOffsets) (reload
 			})
 			load.cursor.allowUsable()
 			s.c.usingCursors.use(load.cursor)
+		}
+
+		reload := func() {
+			if debug {
+				treloading := reloading[load.topic]
+				if treloading == nil {
+					treloading = make(map[int32]epochOffsetWhy)
+					reloading[load.topic] = treloading
+				}
+				treloading[load.partition] = epochOffsetWhy{EpochOffset{load.leaderEpoch, load.offset}, load.err}
+			}
+			reloads.addLoad(load.topic, load.partition, loaded.loadType, load.request)
 		}
 
 		var edl *ErrDataLoss
@@ -1955,19 +2000,25 @@ func (s *consumerSession) handleListOrEpochResults(loaded loadedOffsets) (reload
 		case load.err == nil:
 			use()
 
+		case errors.Is(load.err, errUndefinedEpoch): // only with keepUndefinedEpochOffset; the caller pauses before reloading
+			if load.request.undefinedEpochs%60 == 0 {
+				s.c.cl.cfg.logger.Log(LogLevelWarn, "broker does not know the leader epoch we are validating, keeping our offset and asking again; the partition is not fetched until a leader knows the epoch",
+					"broker", logID(loaded.broker),
+					"topic", load.topic,
+					"partition", load.partition,
+					"offset", load.request.at,
+					"epoch", load.request.epoch,
+					"leader_epoch", load.request.currentEpoch,
+					"prior_attempts", load.request.undefinedEpochs,
+				)
+			}
+			load.request.undefinedEpochs++
+			reload()
+
 		default: // from ErrorCode in a response, or broker request err, or request is canceled as our session is ending
-			reloads.addLoad(load.topic, load.partition, loaded.loadType, load.request)
+			reload()
 			if !kerr.IsRetriable(load.err) && !isRetryableBrokerErr(load.err) && !isDialNonTimeoutErr(load.err) && !isContextErr(load.err) { // non-retryable response error; signal such in a response
 				s.c.addFakeReadyForDraining(load.topic, load.partition, load.err, fmt.Sprintf("notification of non-retryable error from %s request", loaded.loadType))
-			}
-
-			if debug {
-				treloading := reloading[load.topic]
-				if treloading == nil {
-					treloading = make(map[int32]epochOffsetWhy)
-					reloading[load.topic] = treloading
-				}
-				treloading[load.partition] = epochOffsetWhy{EpochOffset{load.leaderEpoch, load.offset}, load.err}
 			}
 		}
 	}
@@ -2193,7 +2244,12 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 			continue // should not happen: kafka replied with something we did not ask for
 		}
 
-		topicPartitions := topics.loadTopic(topic) // must be non-nil at this point
+		topicPartitions := topics.loadTopic(topic)
+		if topicPartitions == nil {
+			// Our session was stopped and the topic was purged
+			// before we got here. Nothing uses our results.
+			continue
+		}
 		for j, rPartition := range rTopic.Partitions {
 			partition := rPartition.Partition
 			loadPart, ok := loadParts[partition]
@@ -2281,7 +2337,7 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 	results <- loaded.addAll(load.errToLoaded(kerr.UnknownTopicOrPartition))
 }
 
-func (*Client) loadEpochsForBrokerLoad(ctx context.Context, broker *broker, load offsetLoadMap, tps *topicsPartitions, results chan<- loadedOffsets) {
+func (cl *Client) loadEpochsForBrokerLoad(ctx context.Context, broker *broker, load offsetLoadMap, tps *topicsPartitions, results chan<- loadedOffsets) {
 	loaded := loadedOffsets{broker: broker.meta.NodeID, loadType: loadTypeEpoch}
 
 	kresp, err := broker.waitResp(ctx, load.buildEpochReq())
@@ -2304,7 +2360,12 @@ func (*Client) loadEpochsForBrokerLoad(ctx context.Context, broker *broker, load
 			continue // should not happen: kafka replied with something we did not ask for
 		}
 
-		topicPartitions := topics.loadTopic(topic) // must be non-nil at this point
+		topicPartitions := topics.loadTopic(topic)
+		if topicPartitions == nil {
+			// Our session was stopped and the topic was purged
+			// before we got here. Nothing uses our results.
+			continue
+		}
 		for _, rPartition := range rTopic.Partitions {
 			partition := rPartition.Partition
 			loadPart, ok := loadParts[partition]
@@ -2337,7 +2398,13 @@ func (*Client) loadEpochsForBrokerLoad(ctx context.Context, broker *broker, load
 			// validating.
 			offset := loadPart.at
 			var err error
-			if rPartition.EndOffset < offset {
+			if cl.cfg.keepUndefinedEpochOffset && loadPart.epoch >= 0 && (rPartition.EndOffset < 0 || rPartition.LeaderEpoch < 0) {
+				// The broker does not know our epoch. If we did not
+				// ask about an epoch (KIP-392 case 4 before anything
+				// is consumed), the answer is always undefined and
+				// retrying would never end, so we reset as usual.
+				err = errUndefinedEpoch
+			} else if rPartition.EndOffset < offset {
 				err = &ErrDataLoss{topic, partition, offset, loadPart.epoch, rPartition.EndOffset, rPartition.LeaderEpoch}
 				offset = rPartition.EndOffset
 			}

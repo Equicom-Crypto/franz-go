@@ -393,6 +393,8 @@ func (cl *Client) OptValues(opt any) []any {
 		return []any{cfg.rack}
 	case namefn(KeepRetryableFetchErrors):
 		return []any{cfg.keepRetryableFetchErrors}
+	case namefn(KeepOffsetOnUndefinedEpoch):
+		return []any{cfg.keepUndefinedEpochOffset}
 	case namefn(DisableFetchCRCValidation):
 		return []any{cfg.disableFetchCRCValidation}
 	case namefn(RecheckPreferredReplicaInterval):
