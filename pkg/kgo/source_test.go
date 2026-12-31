@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -37,7 +38,10 @@ func TestLoopFetchSessionChange(t *testing.T) {
 	defer before.cancel()
 	c.session.Store(before)
 
+	// Closing the client locks workersMu, so a failure below must unlock it first.
 	before.workersMu.Lock()
+	unpark := sync.OnceFunc(before.workersMu.Unlock)
+	defer unpark()
 	s.maybeConsume()
 	parked := fmt.Sprintf("(*consumerSession).incWorker(%p", before)
 	stacks := make([]byte, 1<<20)
@@ -51,7 +55,7 @@ func TestLoopFetchSessionChange(t *testing.T) {
 	defer after.cancel()
 	c.session.Store(after)
 	s.maybeConsume()
-	before.workersMu.Unlock()
+	unpark()
 
 	waitFor("a fetch loop in the second session", after.fetchManagerStarted.Load)
 }
