@@ -41,10 +41,22 @@ type lateFetchMember struct {
 
 func (*lateFetchMember) Level() kgo.LogLevel { return kgo.LogLevelInfo }
 
-func (m *lateFetchMember) Log(_ kgo.LogLevel, msg string, _ ...any) {
-	if msg == "fetch offsets failed due to context cancelation" {
-		m.cancelOnce.Do(func() { close(m.canceled) })
+func (m *lateFetchMember) Log(_ kgo.LogLevel, msg string, keyvals ...any) {
+	switch msg {
+	case "fetch offsets failed due to context cancelation":
+	case "fetch offsets failed with non-retryable error":
+		// Logged instead if the canceled request returned by the time
+		// kgo checked for the cancelation.
+		if !slices.ContainsFunc(keyvals, func(v any) bool {
+			err, ok := v.(error)
+			return ok && errors.Is(err, context.Canceled)
+		}) {
+			return
+		}
+	default:
+		return
 	}
+	m.cancelOnce.Do(func() { close(m.canceled) })
 }
 
 func (m *lateFetchMember) OnFetchPositionResolved(_ string, _ int32, offset int64, _ int32, _ error) {
@@ -251,60 +263,57 @@ func TestCommitInRevokeAfterCanceledOffsetFetch(t *testing.T) {
 	}
 }
 
+// The context of AdjustFetchOffsetsFn is canceled when the session begins
+// revoking, so a slow function does not hold up the rebalance, and the
+// function always returns before OnPartitionsRevoked is called. The error it
+// returns for that is not an error of the group.
+//
 // A cooperative member keeps its partitions across the rebalance, and the next
-// session does not report them as added. Canceling the first OffsetFetch must
-// neither lose them nor end the group session.
-func TestCanceledOffsetFetchResumesCooperative(t *testing.T) {
-	t.Parallel()
-	const records = 10
-	m := newLateFetchMember(t, records, nil, kgo.Balancers(kgo.CooperativeStickyBalancer()))
-	waitClosed(t, m.held, "the first OffsetFetch")
-	m.cl.ForceRebalance()
-	waitClosed(t, m.canceled, "the revoke to cancel the first OffsetFetch")
-
-	if got, want := m.consume(t, records), offsetRange(0, records); !slices.Equal(got, want) {
-		t.Errorf("got offsets %v, want %v", got, want)
-	}
-	if n := m.fetches.Load(); n < 2 {
-		t.Errorf("got %d OffsetFetch requests, want one per session", n)
-	}
-}
-
-// AdjustFetchOffsetsFn is always called before OnPartitionsRevoked, and its
-// context is canceled when the session begins revoking, so a slow function
-// does not hold up the rebalance. The error it returns for that is not an
-// error of the group.
+// session does not report them as added: the canceled fetch must be resumed.
+// This cancels the function and not a held OffsetFetch because a cooperative
+// member heartbeats 500ms into a session, which would wait behind the request.
 func TestRevokeCancelsAdjustFetchOffsets(t *testing.T) {
 	t.Parallel()
 	const records = 10
-	var (
-		calls    atomic.Int32
-		returned atomic.Bool
-		entered  = make(chan struct{})
-	)
-	m := newLateFetchMember(t, records, func(context.Context, *lateFetchMember) {
-		if !returned.Load() {
-			t.Error("OnPartitionsRevoked ran before AdjustFetchOffsetsFn returned")
-		}
-	}, kgo.AdjustFetchOffsetsFn(func(ctx context.Context, os map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error) {
-		if calls.Add(1) > 1 {
-			return os, nil
-		}
-		defer returned.Store(true)
-		close(entered)
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(waitLimit):
-			t.Error("the revoke did not cancel AdjustFetchOffsetsFn")
-			return os, nil
-		}
-	}))
-	m.release()
-	waitClosed(t, entered, "AdjustFetchOffsetsFn")
-	m.cl.ForceRebalance()
+	for _, tc := range []struct {
+		name     string
+		balancer kgo.GroupBalancer
+	}{
+		{"eager", kgo.RangeBalancer()},
+		{"cooperative", kgo.CooperativeStickyBalancer()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				calls    atomic.Int32
+				returned atomic.Bool
+				entered  = make(chan struct{})
+			)
+			m := newLateFetchMember(t, records, func(context.Context, *lateFetchMember) {
+				if !returned.Load() {
+					t.Error("OnPartitionsRevoked ran before AdjustFetchOffsetsFn returned")
+				}
+			}, kgo.Balancers(tc.balancer), kgo.AdjustFetchOffsetsFn(func(ctx context.Context, os map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error) {
+				if calls.Add(1) > 1 {
+					return os, nil
+				}
+				defer returned.Store(true)
+				close(entered)
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(waitLimit):
+					t.Error("the revoke did not cancel AdjustFetchOffsetsFn")
+					return os, nil
+				}
+			}))
+			m.release()
+			waitClosed(t, entered, "AdjustFetchOffsetsFn")
+			m.cl.ForceRebalance()
 
-	if got, want := m.consume(t, records), offsetRange(0, records); !slices.Equal(got, want) {
-		t.Errorf("got offsets %v, want %v", got, want)
+			if got, want := m.consume(t, records), offsetRange(0, records); !slices.Equal(got, want) {
+				t.Errorf("got offsets %v, want %v", got, want)
+			}
+		})
 	}
 }
